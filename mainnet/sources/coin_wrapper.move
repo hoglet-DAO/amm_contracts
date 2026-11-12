@@ -164,8 +164,11 @@ module spike_amm::coin_wrapper {
 
     #[view]
     public fun get_original(fungible_asset: Object<Metadata>): String acquires WrapperAccount, WrapperAccountFA {
-        if (is_wrapper(fungible_asset)) {
+        if (smart_table::contains(&wrapper_account().fungible_asset_to_coin, fungible_asset)) {
             get_coin_type(fungible_asset)
+        } else if (exists<WrapperAccountFA>(wrapper_address()) && smart_table::contains(&wrapper_account_fa().wrapper_to_native, fungible_asset)) {
+            let native_metadata = *smart_table::borrow(&wrapper_account_fa().wrapper_to_native, fungible_asset);
+            format_fungible_asset(native_metadata)
         } else {
             format_fungible_asset(fungible_asset)
         }
@@ -248,6 +251,7 @@ module spike_amm::coin_wrapper {
         amount: u64
     ): (Coin<CoinType>, FlashLoanReceipt<CoinType>) acquires WrapperAccount {
         amm_controller::assert_unpaused();
+        assert!(amount > 0, error::invalid_argument(ERROR_INSUFFICIENT_AMOUNT));
         let wrapper_acc = wrapper_account();
         let wrapper_signer = &account::create_signer_with_capability(&wrapper_acc.signer_cap);
         
@@ -286,25 +290,25 @@ module spike_amm::coin_wrapper {
         to: address
     ) acquires WrapperAccount {
         assert!(signer::address_of(admin) == amm_controller::get_admin(), error::permission_denied(ERROR_NOT_ADMIN));
+        assert!(to != @0x0, error::invalid_argument(ERROR_NOT_ADMIN));
 
         let wrapper_acc = wrapper_account();
         let wrapper_signer = &account::create_signer_with_capability(&wrapper_acc.signer_cap);
-        let total_real_balance = coin::balance<CoinType>(wrapper_address());
+        let total_real_balance = (coin::balance<CoinType>(wrapper_address()) as u128);
         
         let fa_data = fungible_asset_data<CoinType>();
         let total_supply_fa = option::destroy_some(fungible_asset::supply(fa_data.metadata));
 
-        let user_collateral = (total_supply_fa as u64);
-        let available_fees = if (total_real_balance > user_collateral) {
-            total_real_balance - user_collateral
+        let available_fees = if (total_real_balance > total_supply_fa) {
+            total_real_balance - total_supply_fa
         } else {
             0
         };
 
-        assert!(amount <= available_fees, error::invalid_argument(ERROR_INSUFFICIENT_AMOUNT));
+        assert!((amount as u128) <= available_fees, error::invalid_argument(ERROR_INSUFFICIENT_AMOUNT));
 
         let coins = coin::withdraw<CoinType>(wrapper_signer, amount);
-        coin::deposit(to, coins);
+        supra_account::deposit_coins(to, coins);
     }
 
     inline fun fungible_asset_data<CoinType>(): &FungibleAssetData acquires WrapperAccount {
@@ -384,10 +388,18 @@ module spike_amm::coin_wrapper {
             let symbol = fungible_asset::symbol(native_metadata);
             let name = fungible_asset::name(native_metadata);
             let decimals = fungible_asset::decimals(native_metadata);
+            let icon_uri = fungible_asset::icon_uri(native_metadata);
+            let project_uri = fungible_asset::project_uri(native_metadata);
             
             let mut_name = string::utf8(b"Wrapped ");
+            if (string::length(&name) > 24) {
+                name = string::sub_string(&name, 0, 24);
+            };
             string::append(&mut mut_name, name);
             let mut_symbol = string::utf8(b"w");
+            if (string::length(&symbol) > 9) {
+                symbol = string::sub_string(&symbol, 0, 9);
+            };
             string::append(&mut mut_symbol, symbol);
 
             let seed = object::object_address(&native_metadata);
@@ -399,8 +411,8 @@ module spike_amm::coin_wrapper {
                 mut_name,
                 mut_symbol,
                 decimals,
-                string::utf8(b""),
-                string::utf8(b""),
+                icon_uri,
+                project_uri,
             );
 
             let mint_ref = fungible_asset::generate_mint_ref(metadata_constructor_ref);
@@ -451,6 +463,7 @@ module spike_amm::coin_wrapper {
         amount: u64
     ): (FungibleAsset, FlashLoanReceiptFA) acquires WrapperAccount {
         amm_controller::assert_unpaused();
+        assert!(amount > 0, error::invalid_argument(ERROR_INSUFFICIENT_AMOUNT));
         let wrapper_acc = wrapper_account();
         let wrapper_signer = &account::create_signer_with_capability(&wrapper_acc.signer_cap);
         
@@ -478,11 +491,12 @@ module spike_amm::coin_wrapper {
     ) {
         let FlashLoanReceiptFA { amount, fee, metadata } = receipt;
 
-        let repayment_amount = fungible_asset::amount(&payment);
-        assert!(repayment_amount >= amount + fee, error::invalid_argument(ERROR_INVALID_REPAYMENT));
         assert!(fungible_asset::asset_metadata(&payment) == metadata, error::invalid_argument(ERROR_INVALID_REPAYMENT));
 
+        let balance_before = primary_fungible_store::balance(wrapper_address(), metadata);
         primary_fungible_store::deposit(wrapper_address(), payment);
+        let balance_after = primary_fungible_store::balance(wrapper_address(), metadata);
+        assert!(balance_after - balance_before >= amount + fee, error::invalid_argument(ERROR_INVALID_REPAYMENT));
     }
 
     public entry fun collect_accumulated_fees_fa(
@@ -492,24 +506,24 @@ module spike_amm::coin_wrapper {
         to: address
     ) acquires WrapperAccount, WrapperAccountFA {
         assert!(signer::address_of(admin) == amm_controller::get_admin(), error::permission_denied(ERROR_NOT_ADMIN));
+        assert!(to != @0x0, error::invalid_argument(ERROR_NOT_ADMIN));
 
         let wrapper_acc = wrapper_account();
         let wrapper_signer = &account::create_signer_with_capability(&wrapper_acc.signer_cap);
         
-        let total_real_balance = primary_fungible_store::balance(wrapper_address(), native_metadata);
+        let total_real_balance = (primary_fungible_store::balance(wrapper_address(), native_metadata) as u128);
         
         let wrapper_fa_acc = wrapper_account_fa();
         let data = smart_table::borrow(&wrapper_fa_acc.native_to_wrapper, native_metadata);
         let total_supply_fa = option::destroy_some(fungible_asset::supply(data.metadata));
 
-        let user_collateral = (total_supply_fa as u64);
-        let available_fees = if (total_real_balance > user_collateral) {
-            total_real_balance - user_collateral
+        let available_fees = if (total_real_balance > total_supply_fa) {
+            total_real_balance - total_supply_fa
         } else {
             0
         };
 
-        assert!(amount <= available_fees, error::invalid_argument(ERROR_INSUFFICIENT_AMOUNT));
+        assert!((amount as u128) <= available_fees, error::invalid_argument(ERROR_INSUFFICIENT_AMOUNT));
 
         let fee_fa = primary_fungible_store::withdraw(wrapper_signer, native_metadata, amount);
         primary_fungible_store::deposit(to, fee_fa);
@@ -546,27 +560,30 @@ module spike_amm::coin_wrapper {
         let wrapper_signer = &account::create_signer_with_capability(&wrapper_acc.signer_cap);
         let wrapper_addr = signer::address_of(wrapper_signer);
         
-        // Check rewards before attempting to withdraw to avoid ENO_WITHDRAWABLE_REWARDS abort
         let rewards_info = dfmm_framework::iAsset::get_user_rewards(wrapper_addr);
-        let (_, withdrawable, _, _, _) = dfmm_framework::iAsset::deconstruct_user_rewards(&rewards_info);
+        let (allocated, withdrawable, _, _, _) = dfmm_framework::iAsset::deconstruct_user_rewards(&rewards_info);
         
-        if (withdrawable == 0) {
-            return // Silently exit if there are no rewards yet, saving gas and avoiding the abort.
+        if (allocated > 0) {
+            poel::claim_rewards(wrapper_signer);
         };
 
-        let balance_before = coin::balance<SupraCoin>(wrapper_addr);
-        
-        // Claim the rewards generated by the iAssets held in this wrapper vault
-        poel::withdraw_rewards(wrapper_signer);
-        
-        let balance_after = coin::balance<SupraCoin>(wrapper_addr);
-        let yield_earned = balance_after - balance_before;
-        
-        if (yield_earned > 0) {
-            let yield_coins = coin::withdraw<SupraCoin>(wrapper_signer, yield_earned);
-            let fee_to = amm_controller::get_fee_to();
-            coin::deposit(fee_to, yield_coins);
-        }
+        if (withdrawable > 0) {
+            let balance_before = coin::balance<SupraCoin>(wrapper_addr);
+            
+            // Claim the rewards generated by the iAssets held in this wrapper vault
+            poel::withdraw_rewards(wrapper_signer);
+            
+            let balance_after = coin::balance<SupraCoin>(wrapper_addr);
+            let yield_earned = balance_after - balance_before;
+            
+            if (yield_earned > 0) {
+                let fee_to = amm_controller::get_fee_to();
+                if (fee_to != @0x0) {
+                    let yield_coins = coin::withdraw<SupraCoin>(wrapper_signer, yield_earned);
+                    supra_account::deposit_coins(fee_to, yield_coins);
+                };
+            };
+        };
     }
 
 }

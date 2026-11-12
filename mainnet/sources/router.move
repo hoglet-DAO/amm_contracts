@@ -12,9 +12,11 @@ module spike_amm::amm_router {
     use supra_framework::timestamp;
     use spike_amm::amm_factory;
     use spike_amm::amm_pair;
+    use spike_amm::amm_controller;
     use spike_amm::coin_wrapper;
     use razor_libs::utils;
     use razor_libs::sort;
+    use razor_libs::math;
     use hoglet_buffer::manager;
 
     const ERROR_EXPIRED: u64 = 1;
@@ -268,23 +270,17 @@ module spike_amm::amm_router {
     }
 
     public entry fun wrap_coin<CoinType>(
-        sender: &signer,
-        amount: u64
+        _sender: &signer,
+        _amount: u64
     ) {
-        let to = signer::address_of(sender);
-        let coin = coin::withdraw<CoinType>(sender, amount);
-        let fa = coin::coin_to_fungible_asset<CoinType>(coin);
-        primary_fungible_store::deposit(to, fa);
+        abort error::unavailable(ERROR_USE_COIN_FUNCTION)
     }
 
     public entry fun wrap_supra(
-        sender: &signer,
-        amount: u64,
+        _sender: &signer,
+        _amount: u64,
     ) {
-        let to = signer::address_of(sender);
-        let coin = coin::withdraw<SupraCoin>(sender, amount);
-        let fa = coin::coin_to_fungible_asset<SupraCoin>(coin);
-        primary_fungible_store::deposit(to, fa);
+        abort error::unavailable(ERROR_USE_COIN_FUNCTION)
     }
 
     fun wrap_beta<CoinType>(
@@ -317,6 +313,9 @@ module spike_amm::amm_router {
         tokenA: address,
         tokenB: address
     ) {
+        let tokenA = get_canonical_address(tokenA);
+        let tokenB = get_canonical_address(tokenB);
+
         let bwsup_address = get_address_BWSUP();
         let is_supra = (tokenB == bwsup_address);
         
@@ -334,7 +333,7 @@ module spike_amm::amm_router {
         };
 
         assert!(
-            is_supra || is_iasset || amm_factory::is_whitelisted(signer::address_of(sender)),
+            is_supra || is_iasset,
             error::invalid_argument(ERROR_TOKEN_B_MUST_BE_BWSUP)
         );
         amm_factory::create_pair_locked(sender, tokenA, tokenB);
@@ -618,6 +617,7 @@ module spike_amm::amm_router {
         validate_amount(amount_supra_desired);
         
         let token_object = object::address_to_object<Metadata>(token);
+        assert!(!coin_wrapper::is_wrapper(token_object), error::invalid_argument(ERROR_CANNOT_EXTRACT_INTERNAL_FA));
         let supra_object = coin_wrapper::get_wrapper<SupraCoin>(); 
         let supra_addr = object::object_address(&supra_object);
 
@@ -751,6 +751,7 @@ module spike_amm::amm_router {
         let sender_addr = signer::address_of(sender);
         assert_is_pure_native_fa(token);
         let tokenA_object = object::address_to_object<Metadata>(token);
+        assert!(!coin_wrapper::is_wrapper(tokenA_object), error::invalid_argument(ERROR_CANNOT_EXTRACT_INTERNAL_FA));
         let tokenB_object = coin_wrapper::create_fungible_asset<CoinType>();
 
         let tokenB_addr = object::object_address(&tokenB_object);
@@ -1215,7 +1216,7 @@ module spike_amm::amm_router {
 
 
     //SWAP FUNCTIONS FUNGIBLE ASSETS
-public entry fun swap_exact_tokens_for_tokens(
+    public entry fun swap_exact_tokens_for_tokens(
         sender: &signer,
         amount_in: u64,
         amount_out_min: u64,
@@ -1359,7 +1360,35 @@ public entry fun swap_exact_tokens_for_tokens(
             error::invalid_state(ERROR_INSUFFICIENT_INPUT_AMOUNT)
         );
 
-        swap_for_exact_output_internal(sender, total_amount_in_calculated, amount_out, path, to);
+        let _ = swap_for_exact_output_internal(sender, total_amount_in_calculated, amount_out, path, to);
+    }
+
+    fun get_amount_in_dynamic(
+        amount_out: u64,
+        reserve_in: u64,
+        reserve_out: u64,
+        fee_bps: u8
+    ): u64 {
+        assert!(amount_out > 0, error::invalid_argument(ERROR_INSUFFICIENT_OUTPUT_AMOUNT));
+        assert!(reserve_in > 0 && reserve_out > amount_out, error::invalid_state(ERROR_INSUFFICIENT_AMOUNT));
+        let numerator = (reserve_in as u256) * (amount_out as u256) * 10000;
+        let denominator = ((reserve_out - amount_out) as u256) * (10000 - (fee_bps as u256));
+        (((numerator / denominator) + 1) as u64)
+    }
+
+    fun get_amount_out_dynamic(
+        amount_in: u64,
+        reserve_in: u64,
+        reserve_out: u64,
+        fee_bps: u8
+    ): u64 {
+        assert!(amount_in > 0, error::invalid_argument(ERROR_INSUFFICIENT_INPUT_AMOUNT));
+        assert!(reserve_in > 0 && reserve_out > 0, error::invalid_state(ERROR_INSUFFICIENT_AMOUNT));
+        let fee_multiplier = 10000 - (fee_bps as u256);
+        let amount_in_with_fee = (amount_in as u256) * fee_multiplier;
+        let numerator = amount_in_with_fee * (reserve_out as u256);
+        let denominator = (reserve_in as u256) * 10000 + amount_in_with_fee;
+        ((numerator / denominator) as u64)
     }
 
     fun calculate_amount_in_for_exact_out(
@@ -1368,6 +1397,7 @@ public entry fun swap_exact_tokens_for_tokens(
     ): u64 {
         let path_len = vector::length(&path);
         assert!(path_len >= 2, error::invalid_argument(ERROR_INVALID_PATH));
+        let fee_bps = amm_controller::get_swap_fee();
 
         let i = path_len - 1;
         let current_target_amount = amount_out;
@@ -1386,10 +1416,11 @@ public entry fun swap_exact_tokens_for_tokens(
                 (r1, r0)
             };
 
-            current_target_amount = utils::get_amount_in(
+            current_target_amount = get_amount_in_dynamic(
                 current_target_amount,
                 reserve_of_from_token,
-                reserve_of_to_token
+                reserve_of_to_token,
+                fee_bps
             );
             i = i - 1;
         };
@@ -1402,7 +1433,7 @@ public entry fun swap_exact_tokens_for_tokens(
         amount_out_expected: u64,
         path: vector<address>,
         to: address
-    ) {
+    ): u64 {
         let path_len = vector::length(&path);
         assert!(path_len >= 2, error::invalid_argument(ERROR_INVALID_PATH));
         let sender_addr = signer::address_of(sender);
@@ -1431,13 +1462,13 @@ public entry fun swap_exact_tokens_for_tokens(
             i = i + 1;
         };
         let final_amount_obtained = fungible_asset::amount(&current_processing_asset);
-        let tolerance = (path_len - 1); 
         assert!(
-            final_amount_obtained + tolerance >= amount_out_expected,
+            final_amount_obtained >= amount_out_expected,
             error::invalid_state(ERROR_INSUFFICIENT_OUTPUT_AMOUNT)
         );
 
         smart_deposit(to, current_processing_asset);
+        final_amount_obtained
     }
 
     public entry fun swap_coin_for_exact_tokens_beta<CoinType>(
@@ -1469,7 +1500,7 @@ public entry fun swap_exact_tokens_for_tokens(
         );
 
         wrap_beta<CoinType>(sender, sender_addr, total_amount_in_calculated);
-        swap_for_exact_output_internal(sender, total_amount_in_calculated, amount_out, path, to);
+        let _ = swap_for_exact_output_internal(sender, total_amount_in_calculated, amount_out, path, to);
     }
 
     public entry fun swap_supra_for_exact_tokens(
@@ -1581,6 +1612,9 @@ public entry fun swap_exact_tokens_for_tokens(
         let final_length = vector::length(&path);
         assert!(final_length >= MIN_PATH_LENGTH, error::invalid_argument(ERROR_INVALID_PATH_LENGTH));
         
+        let end_token_metadata = object::address_to_object<Metadata>(*vector::borrow(&path, final_length - 1));
+        assert!(!coin_wrapper::is_wrapper(end_token_metadata), error::invalid_argument(ERROR_CANNOT_EXTRACT_INTERNAL_FA));
+
         let sender_addr = signer::address_of(sender);
         
         let bwsup_metadata = object::address_to_object<Metadata>(bwsup_addr);
@@ -1721,9 +1755,7 @@ public entry fun swap_exact_tokens_for_tokens(
             deadline,
             false
         );
-        let sender_addr = signer::address_of(sender);
-        primary_fungible_store::deposit(sender_addr, current_processing_asset);
-        unwrap_beta<SupraCoin>(sender, to, amount_out);
+        smart_deposit(to, current_processing_asset);
     }
 
     public entry fun swap_exact_tokens_for_supra(
@@ -1833,15 +1865,7 @@ public entry fun swap_exact_tokens_for_tokens(
         to: address,
         deadline: u64,
     ) {
-        ensure(deadline);
-        let path = normalize_path(path); 
-        let sender_addr = signer::address_of(sender);
-
-        smart_inject_path_start<CoinType>(&mut path);
-        assert!(vector::length(&path) >= MIN_PATH_LENGTH, error::invalid_argument(ERROR_INVALID_PATH_LENGTH));
-        wrap_beta<CoinType>(sender, sender_addr, amount_coin);
-
-        swap_exact_input_internal(sender, amount_coin, amount_out_min, path, to);
+        swap_exact_coin_for_tokens_beta<CoinType>(sender, amount_coin, amount_out_min, path, to, deadline);
     }
     
     public entry fun swap_coin_for_exact_tokens<CoinType>(
@@ -1852,22 +1876,7 @@ public entry fun swap_exact_tokens_for_tokens(
         to: address,
         deadline: u64,
     ) {
-        ensure(deadline);
-        let path = normalize_path(path); 
-        let sender_addr = signer::address_of(sender);
-
-        smart_inject_path_start<CoinType>(&mut path);
-        assert!(vector::length(&path) >= MIN_PATH_LENGTH, error::invalid_argument(ERROR_INVALID_PATH_LENGTH));
-        let total_amount_in_calculated = calculate_amount_in_for_exact_out(path, amount_out);
-
-        assert!(
-            total_amount_in_calculated <= amount_coin_max,
-            error::invalid_state(ERROR_INSUFFICIENT_INPUT_AMOUNT)
-        );
-
-        wrap_beta<CoinType>(sender, sender_addr, total_amount_in_calculated);
-
-        swap_for_exact_output_internal(sender, total_amount_in_calculated, amount_out, path, to);
+        swap_coin_for_exact_tokens_beta<CoinType>(sender, amount_out, amount_coin_max, path, to, deadline);
     }
 
     public entry fun swap_exact_tokens_for_coins_beta<CoinType>(
@@ -1984,7 +1993,7 @@ public entry fun swap_exact_tokens_for_tokens(
         wrap_beta<CoinType_A>(sender, sender_addr, total_amount_in_calculated);
 
         if (is_b_supra) {
-            swap_for_exact_output_internal(
+            let _ = swap_for_exact_output_internal(
                 sender, 
                 total_amount_in_calculated, 
                 amount_out_coin, 
@@ -1992,7 +2001,7 @@ public entry fun swap_exact_tokens_for_tokens(
                 to 
             );
         } else {
-            swap_for_exact_output_internal(
+            let final_amount = swap_for_exact_output_internal(
                 sender, 
                 total_amount_in_calculated, 
                 amount_out_coin, 
@@ -2000,7 +2009,7 @@ public entry fun swap_exact_tokens_for_tokens(
                 sender_addr 
             );
 
-            unwrap_beta<CoinType_B>(sender, to, amount_out_coin);
+            unwrap_beta<CoinType_B>(sender, to, final_amount);
         }
     }
     
@@ -2016,6 +2025,9 @@ public entry fun swap_exact_tokens_for_tokens(
         tokenB: address,
         liquidity: u64
     ): (u64, u64) {
+        let tokenA = get_canonical_address(tokenA);
+        let tokenB = get_canonical_address(tokenB);
+
         let tokenA_object = object::address_to_object<Metadata>(tokenA);
         let tokenB_object = object::address_to_object<Metadata>(tokenB);
 
@@ -2035,6 +2047,26 @@ public entry fun swap_exact_tokens_for_tokens(
 
         let (reserve_a, reserve_b, _) = amm_pair::get_reserves(pair);
         let total_supply = amm_pair::lp_token_supply(pair);
+
+        if (total_supply == 0) {
+            return (0, 0)
+        };
+
+        if (amm_controller::get_fee_on()) {
+            let k_last = amm_pair::get_k_last(pair);
+            if (k_last != 0) {
+                let root_k = math::sqrt(reserve_a, reserve_b);
+                let root_k_last = math::sqrt_128(k_last);
+                if (root_k > root_k_last) {
+                    let delta_k = ((root_k - root_k_last) as u256);
+                    let total_supply_256 = (total_supply as u256);
+                    let numerator = total_supply_256 * delta_k;
+                    let denominator = (root_k as u256) * 5 + (root_k_last as u256);
+                    let fee_liquidity = ((numerator / denominator) as u128);
+                    total_supply = total_supply + fee_liquidity;
+                };
+            };
+        };
 
         let expected_a = (liquidity as u128) * (reserve_a as u128) / (total_supply as u128);
         let expected_b = (liquidity as u128) * (reserve_b as u128) / (total_supply as u128);
@@ -2087,7 +2119,8 @@ public entry fun swap_exact_tokens_for_tokens(
             };
             
             let amount = *vector::borrow(&amounts, k);
-            let amount_out = utils::get_amount_out(amount, reserve_in, reserve_out);
+            let fee_bps = amm_controller::get_swap_fee();
+            let amount_out = get_amount_out_dynamic(amount, reserve_in, reserve_out, fee_bps);
             *vector::borrow_mut(&mut amounts, k + 1) = amount_out;
             
             k = k + 1;
@@ -2143,7 +2176,8 @@ public entry fun swap_exact_tokens_for_tokens(
             };
 
             let amount = *vector::borrow(&amounts, k);
-            let amount_in = utils::get_amount_in(amount, reserve_in, reserve_out);
+            let fee_bps = amm_controller::get_swap_fee();
+            let amount_in = get_amount_in_dynamic(amount, reserve_in, reserve_out, fee_bps);
             *vector::borrow_mut(&mut amounts, k - 1) = amount_in;
             
             k = k - 1;

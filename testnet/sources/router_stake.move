@@ -7,6 +7,7 @@ module spike_staking::router_stake {
     use supra_framework::object::{Self};
     use supra_framework::fungible_asset::{Metadata};
     use supra_framework::supra_coin::SupraCoin;
+    use supra_framework::supra_account;
     use aptos_std::error;
     use aptos_token::token;
 
@@ -46,6 +47,16 @@ module spike_staking::router_stake {
         addr
     }
 
+    fun assert_valid_canonical_fa(addr: address) {
+        assert!(object::object_exists<Metadata>(addr), error::invalid_argument(ERR_USE_COIN_FUNCTION_FOR_SUPRA));
+        let metadata = object::address_to_object<Metadata>(addr);
+        assert!(!coin_wrapper::is_wrapper(metadata), error::invalid_argument(ERR_CANNOT_EXTRACT_INTERNAL_FA));
+        assert!(
+            option::is_none(&coin::paired_coin(metadata)),
+            error::invalid_argument(ERR_USE_COIN_FUNCTION_FOR_SUPRA)
+        );
+    }
+
     fun wrap_coin<CoinType>(
         sender: &signer,
         to: address,
@@ -82,7 +93,7 @@ module spike_staking::router_stake {
         let supra_object = coin_wrapper::get_wrapper<CoinType>();
         let bwsup = primary_fungible_store::withdraw(sender, supra_object, amount);
         let supra = coin_wrapper::unwrap<CoinType>(bwsup);
-        coin::deposit(to, supra);
+        supra_account::deposit_coins(to, supra);
     }
 
     public entry fun register_pool_fa(
@@ -94,6 +105,8 @@ module spike_staking::router_stake {
     ) {
         let stake_addr = get_canonical_address(stake_addr);
         let reward_addr = get_canonical_address(reward_addr);
+        assert_valid_canonical_fa(stake_addr);
+        assert_valid_canonical_fa(reward_addr);
 
         assert!(reward_amount > 0, error::invalid_argument(ERR_REWARD_AMOUNT_MUST_BE_POSITIVE));
         stake_fa::register_pool(
@@ -114,6 +127,7 @@ module spike_staking::router_stake {
         duration: u64
     ) {
         let reward_addr = get_canonical_address(reward_addr);
+        assert_valid_canonical_fa(reward_addr);
 
         assert!(reward_amount > 0, error::invalid_argument(ERR_REWARD_AMOUNT_MUST_BE_POSITIVE));
         let stake_addr = get_wrapped_fa_address<StakeCoinType>();
@@ -134,6 +148,7 @@ module spike_staking::router_stake {
         duration: u64
     ) {
         let stake_addr = get_canonical_address(stake_addr);
+        assert_valid_canonical_fa(stake_addr);
 
         let reward_metadata_obj = coin_wrapper::create_fungible_asset<RewardCoinType>();
         let reward_addr = object::object_address(&reward_metadata_obj); 
@@ -195,6 +210,8 @@ module spike_staking::router_stake {
     ) {
         let stake_addr = get_canonical_address(stake_addr);
         let reward_addr = get_canonical_address(reward_addr);
+        assert_valid_canonical_fa(stake_addr);
+        assert_valid_canonical_fa(reward_addr);
 
         assert!(reward_amount > 0, error::invalid_argument(ERR_REWARD_AMOUNT_MUST_BE_POSITIVE));
         let boost_config = stake_fa::create_boost_config(collection_owner, collection_name, boost_percent);
@@ -218,6 +235,7 @@ module spike_staking::router_stake {
         boost_percent: u128
     ) {
         let reward_addr = get_canonical_address(reward_addr);
+        assert_valid_canonical_fa(reward_addr);
 
         assert!(reward_amount > 0, error::invalid_argument(ERR_REWARD_AMOUNT_MUST_BE_POSITIVE));
         let stake_addr = get_wrapped_fa_address<StakeCoinType>();
@@ -242,6 +260,7 @@ module spike_staking::router_stake {
         boost_percent: u128
     ) {
         let stake_addr = get_canonical_address(stake_addr);
+        assert_valid_canonical_fa(stake_addr);
         let reward_metadata_obj = coin_wrapper::create_fungible_asset<RewardCoinType>();
         let reward_addr = object::object_address(&reward_metadata_obj); 
         let owner_addr = signer::address_of(pool_owner);
@@ -519,7 +538,6 @@ module spike_staking::router_stake {
         let supra_metadata_obj = coin_wrapper::get_wrapper<SupraCoin>();
         let bwsup = object::object_address(&supra_metadata_obj);
         assert!(stake_addr != bwsup, error::invalid_argument(ERR_USE_COIN_FUNCTION_FOR_SUPRA));
-        assert!(reward_addr != bwsup, error::invalid_argument(ERR_USE_COIN_FUNCTION_FOR_SUPRA));
 
         let pool_key = stake_fa::new_pool_identifier(
             pool_creator_address,
@@ -556,7 +574,7 @@ module spike_staking::router_stake {
 
         let unstaked_fa = stake_fa::unstake(user, pool_key, unstake_amount);
         let unstaked_coin = coin_wrapper::unwrap<StakeCoinType>(unstaked_fa);
-        coin::deposit(user_addr, unstaked_coin);
+        supra_account::deposit_coins(user_addr, unstaked_coin);
     }    
 
     public entry fun unstake_and_remove_boost(
@@ -599,9 +617,6 @@ module spike_staking::router_stake {
     ) {
         let reward_addr = get_canonical_address(reward_addr);
 
-        let supra_metadata_obj = coin_wrapper::get_wrapper<SupraCoin>();
-        let bwsup = object::object_address(&supra_metadata_obj);
-        assert!(reward_addr != bwsup, error::invalid_argument(ERR_USE_COIN_FUNCTION_FOR_SUPRA));
         let stake_addr = get_wrapped_fa_address<StakeCoinType>();
 
         let pool_key = stake_fa::new_pool_identifier(
@@ -671,7 +686,7 @@ module spike_staking::router_stake {
         if (!coin::is_account_registered<RewardCoinType>(user_addr)) {
             coin::register<RewardCoinType>(user);
         };
-        coin::deposit(user_addr, reward_coin);
+        supra_account::deposit_coins(user_addr, reward_coin);
     }
 
     public entry fun deposit_reward_assets(
@@ -964,7 +979,7 @@ module spike_staking::router_stake {
         if (option::is_some(&fa_option)) {
             let unstaked_fa = option::extract(&mut fa_option);
             let unstaked_coin = coin_wrapper::unwrap<StakeCoinType>(unstaked_fa);
-            coin::deposit(user_addr, unstaked_coin);
+            supra_account::deposit_coins(user_addr, unstaked_coin);
         };
         option::destroy_none(fa_option);
 
@@ -993,7 +1008,7 @@ module spike_staking::router_stake {
         if (option::is_some(&fa_option)) {
             let unstaked_fa_wrapped = option::extract(&mut fa_option);
             let unstaked_coin_original = coin_wrapper::unwrap<StakeCoinType>(unstaked_fa_wrapped);
-            coin::deposit(user_addr, unstaked_coin_original);
+            supra_account::deposit_coins(user_addr, unstaked_coin_original);
         };
         option::destroy_none(fa_option);
 

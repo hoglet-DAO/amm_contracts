@@ -137,6 +137,9 @@ module spike_amm::amm_factory {
       let launchpad_config = safe_launchpad_config_mut();
       assert!(simple_map::contains_key(&launchpad_config.whitelist, &creator), error::permission_denied(ERROR_NOT_WHITELISTED));
       
+      assert_is_pure_native_fa(tokenA);
+      assert_is_pure_native_fa(tokenB);
+
       create_pair_internal(sender, tokenA, tokenB);
 
       let token0_object = object::address_to_object<Metadata>(tokenA);
@@ -156,14 +159,14 @@ module spike_amm::amm_factory {
   ) acquires LaunchpadConfig {
       let creator_address = signer::address_of(creator_signer);
       assert!(exists<LaunchpadConfig>(amm_controller::get_signer_address()), error::invalid_state(ERROR_LAUNCHPAD_NOT_INITIALIZED));
-      let launchpad_config = safe_launchpad_config();
+      let launchpad_config = safe_launchpad_config_mut();
 
       assert!(
           simple_map::contains_key(&launchpad_config.creator_map, &pair_address),
           error::permission_denied(ERROR_FORBIDDEN)
       );
 
-      let original_creator = *simple_map::borrow(&launchpad_config.creator_map, &pair_address);
+      let (_, original_creator) = simple_map::remove(&mut launchpad_config.creator_map, &pair_address);
       assert!(original_creator == creator_address, error::permission_denied(ERROR_FORBIDDEN));
 
       let pair_object = object::address_to_object<Pair>(pair_address);
@@ -193,7 +196,7 @@ module spike_amm::amm_factory {
     let factory = safe_factory();
     let all_pairs = &factory.all_pairs;
     let len = smart_vector::length(all_pairs);
-    let end = if (start + limit > len) { len } else { start + limit };
+    let end = if (start >= len) { len } else if (limit > len - start) { len } else { start + limit };
         
     let results = vector::empty();
     let i = start;
@@ -247,6 +250,9 @@ module spike_amm::amm_factory {
 
   #[view]
   public fun pair_exists(tokenA: Object<Metadata>, tokenB: Object<Metadata>): bool acquires Factory {
+    if (tokenA == tokenB) {
+      return false
+    };
     let (token0, token1) = sort::sort_two_tokens(tokenA, tokenB);
     let pair_seed = amm_pair::get_pair_seed(token0, token1);
     let pair_map = &safe_factory().pair_map;
@@ -256,6 +262,9 @@ module spike_amm::amm_factory {
 
   #[view]
   public fun pair_exists_safe(tokenA: Object<Metadata>, tokenB: Object<Metadata>): bool {
+    if (tokenA == tokenB) {
+      return false
+    };
     let (token0, token1) = sort::sort_two_tokens(tokenA, tokenB);
     let (is_exists, _) = amm_pair::liquidity_pool_address_safe(token0, token1);
     is_exists
@@ -289,6 +298,10 @@ module spike_amm::amm_factory {
 
   public entry fun set_fee_to(account: &signer, fee_to: address) {
     amm_controller::set_fee_to(account, fee_to);
+  }
+
+  public entry fun set_fee_on(account: &signer, fee_on: bool) {
+    amm_controller::set_fee_on(account, fee_on);
   }
 
   public entry fun claim_admin(account: &signer) {

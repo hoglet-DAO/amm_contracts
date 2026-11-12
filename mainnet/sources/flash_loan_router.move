@@ -70,18 +70,8 @@ module spike_amm::flash_loan_router {
 
         // 1. Decide which token to borrow (Wrapper vs Native)
         if (is_legacy) {
-            let wrapper_metadata = coin_wrapper::get_wrapper<CoinType>();
-            let native_metadata = get_smart_metadata_internal<CoinType>();
-            
-            let wrapper_bal = amm_pair::balance_of(pair, wrapper_metadata);
-            let native_bal = amm_pair::balance_of(pair, native_metadata);
-
-            if (wrapper_bal > native_bal) {
-                use_wrapper = true;
-                token_to_borrow = wrapper_metadata;
-            } else {
-                token_to_borrow = native_metadata;
-            }
+            use_wrapper = true;
+            token_to_borrow = coin_wrapper::get_wrapper<CoinType>();
         } else {
             token_to_borrow = get_smart_metadata_internal<CoinType>();
         };
@@ -254,8 +244,12 @@ module spike_amm::flash_loan_router {
         };
 
         // 2. Check Pool (We try to see if the pool has the Wrapper or the Native)
-        let native_meta = get_smart_metadata_internal<CoinType>();
-        let pool_bal_native = amm_pair::balance_of(pair, native_meta);
+        let pool_bal_native = 0;
+        let native_meta_opt = coin::paired_metadata<CoinType>();
+        if (option::is_some(&native_meta_opt)) {
+            let native_meta = option::destroy_some(native_meta_opt);
+            pool_bal_native = amm_pair::balance_of(pair, native_meta);
+        };
         
         let pool_bal_wrapper = 0;
         if (coin_wrapper::is_supported<CoinType>()) {
@@ -288,18 +282,20 @@ module spike_amm::flash_loan_router {
     #[view]
     public fun max_flash_loan_pool_smart<CoinType>(pair: Object<amm_pair::Pair>): u64 {
         let is_legacy = coin_wrapper::is_supported<CoinType>();
+        let pool_bal_wrapper = 0;
         if (is_legacy) {
             let wrapper_metadata = coin_wrapper::get_wrapper<CoinType>();
-            let native_metadata = get_smart_metadata_internal<CoinType>();
-            
-            let wrapper_bal = amm_pair::balance_of(pair, wrapper_metadata);
-            let native_bal = amm_pair::balance_of(pair, native_metadata);
+            pool_bal_wrapper = amm_pair::balance_of(pair, wrapper_metadata);
+        };
 
-            if (wrapper_bal > native_bal) { wrapper_bal } else { native_bal }
-        } else {
-            let native_metadata = get_smart_metadata_internal<CoinType>();
-            amm_pair::balance_of(pair, native_metadata)
-        }
+        let pool_bal_native = 0;
+        let native_meta_opt = coin::paired_metadata<CoinType>();
+        if (option::is_some(&native_meta_opt)) {
+            let native_meta = option::destroy_some(native_meta_opt);
+            pool_bal_native = amm_pair::balance_of(pair, native_meta);
+        };
+
+        if (pool_bal_wrapper > pool_bal_native) { pool_bal_wrapper } else { pool_bal_native }
     }
 
     #[view]

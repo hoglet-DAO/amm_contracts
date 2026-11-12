@@ -24,7 +24,6 @@ module spike_amm::amm_pair {
   use razor_libs::math;
   use razor_libs::fixedpoint64;
   use razor_libs::sort;
-  use razor_libs::utils;
   use aptos_std::math64;
   use aptos_std::smart_table::{Self, SmartTable};
 
@@ -83,6 +82,14 @@ module spike_amm::amm_pair {
   #[resource_group_member(group = supra_framework::object::ObjectGroup)]
   struct PairExtendRef has key {
       extend_ref: object::ExtendRef,
+  }
+
+  /// Reserves cached at the end of the last state-changing operation.
+  /// The TWAP accumulator uses these instead of the live balances, so a direct
+  /// `fungible_asset::deposit` cannot rewrite past intervals.
+  struct PairReserves has key {
+    reserve0: u64,
+    reserve1: u64,
   }
 
   #[event]
@@ -162,11 +169,11 @@ module spike_amm::amm_pair {
       pair: Object<Pair>,
       token_to_borrow: Object<Metadata>,
       amount: u64
-  ): (FungibleAsset, FlashLoanReceipt) acquires Pair, FlashLoanState {
+  ): (FungibleAsset, FlashLoanReceipt) acquires Pair, PairReserves, PairExtendRef, FlashLoanState {
       amm_controller::assert_unpaused();
+      assert!(amount > 0, error::invalid_argument(ERROR_ZERO_AMOUNT));
       let lp_data = pair_data_mut(&pair);
       assert!(!lp_data.locked, error::permission_denied(ERROR_LOCKED));
-      lp_data.locked = true; 
 
       let token0 = fungible_asset::store_metadata(lp_data.token0);
       let token1 = fungible_asset::store_metadata(lp_data.token1);
@@ -175,6 +182,14 @@ module spike_amm::amm_pair {
           token_to_borrow == token0 || token_to_borrow == token1, 
           error::invalid_argument(ERROR_INVALID_TOKEN)
       );
+
+      // Consolidate honest TWAP accumulators up to current block before loan withdrawal
+      let balance0 = fungible_asset::balance(lp_data.token0);
+      let balance1 = fungible_asset::balance(lp_data.token1);
+      let (_, reserve0, reserve1) = ensure_pair_reserves(pair, balance0, balance1);
+      update(lp_data, balance0, balance1, reserve0, reserve1);
+
+      lp_data.locked = true;
 
       let bps = amm_controller::get_flash_loan_fee_bps(); 
       let fee = ((((amount as u128) * (bps as u128) + 9999) / 10000) as u64);
@@ -215,7 +230,7 @@ module spike_amm::amm_pair {
       pair: Object<Pair>,
       payment: FungibleAsset,
       receipt: FlashLoanReceipt
-  ) acquires Pair, FlashLoanState {
+  ) acquires Pair, PairReserves, PairExtendRef, FlashLoanState {
       let FlashLoanReceipt { amount_loaned, fee, token_borrowed } = receipt;
 
       let lp = pair_data_mut(&pair);
@@ -244,6 +259,10 @@ module spike_amm::amm_pair {
       let actual_payment_amount = balance_after - balance_before;
       assert!(actual_payment_amount >= required_amount, error::invalid_argument(ERROR_INSUFFICIENT_REPAYMENT));
       
+      let balance0 = fungible_asset::balance(lp.token0);
+      let balance1 = fungible_asset::balance(lp.token1);
+      sync(pair, lp, balance0, balance1, balance0, balance1);
+
       lp.locked = false;
   }
 
@@ -262,14 +281,20 @@ module spike_amm::amm_pair {
     &mut borrow_global_mut<FlashLoanState>(amm_addr).active_loans
   }
 
-  fun assert_locked(pair: Object<Pair>) acquires Pair {
+  #[view]
+  public fun is_locked(pair: Object<Pair>): bool acquires Pair {
     let lp = pair_data(&pair);
-    let locked = lp.locked;
-    assert!(locked == false, error::permission_denied(ERROR_LOCKED));
+    lp.locked
+  }
+
+  public fun assert_unlocked(pair: Object<Pair>) acquires Pair {
+    let lp = pair_data(&pair);
+    assert!(!lp.locked, error::permission_denied(ERROR_LOCKED));
   }
 
   #[view]
   public fun get_reserves(pair: Object<Pair>): (u64, u64, u64) acquires Pair {
+    assert_unlocked(pair);
     let pair_data = pair_data(&pair);
     (
       fungible_asset::balance(pair_data.token0),
@@ -304,12 +329,14 @@ module spike_amm::amm_pair {
 
   #[view]
   public fun balance0(pair: Object<Pair>): u64 acquires Pair {
+    assert_unlocked(pair);
     let pair_data = pair_data(&pair);
     fungible_asset::balance(pair_data.token0)
   }
 
   #[view]
   public fun balance1(pair: Object<Pair>): u64 acquires Pair {
+    assert_unlocked(pair);
     let pair_data = pair_data(&pair);
     fungible_asset::balance(pair_data.token1)
   }
@@ -328,6 +355,7 @@ module spike_amm::amm_pair {
 
   #[view]
   public fun balance_of(pair: Object<Pair>, token: Object<Metadata>): u64 acquires Pair {
+    assert_unlocked(pair);
     let pair_data = pair_data(&pair);
     let token0_meta = fungible_asset::store_metadata(pair_data.token0);
     let token1_meta = fungible_asset::store_metadata(pair_data.token1);
@@ -345,6 +373,7 @@ module spike_amm::amm_pair {
     token0: Object<Metadata>,
     token1: Object<Metadata>,
   ): Object<Pair> {
+    assert!(token0 != token1, error::invalid_argument(ERROR_IDENTICAL_ADDRESSES));
     if (!sort::is_sorted_two(token0, token1)) {
       return initialize(token1, token0)
     };
@@ -369,6 +398,11 @@ module spike_amm::amm_pair {
 
     move_to(pair_signer, PairExtendRef {
         extend_ref: object::generate_extend_ref(pair_constructor_ref)
+    });
+
+    move_to(pair_signer, PairReserves {
+        reserve0: 0,
+        reserve1: 0,
     });
 
     let pair = object::convert(lp_token);
@@ -397,20 +431,12 @@ module spike_amm::amm_pair {
       let user_rewards = iAsset::get_user_rewards(pair_addr);
       let (allocated, withdrawable, _, _, _) = iAsset::deconstruct_user_rewards(&user_rewards);
       
-      // Phase Duration set to 1 day (86400 seconds)
-      let current_time = timestamp::now_seconds();
-      let phases_since_epoch = current_time / 86400;
-      
-      if (phases_since_epoch % 2 == 0) {
-          // Even phase (Day 1): Claim rewards to start the lockup timer
-          if (allocated > 0) {
-              poel::claim_rewards(pair_signer);
-          };
-      } else {
-          // Odd phase (Day 2): Lockup cycle has passed, safe to withdraw
-          if (withdrawable > 0) {
-              poel::withdraw_rewards(pair_signer);
-          };
+      if (allocated > 0) {
+          poel::claim_rewards(pair_signer);
+      };
+
+      if (withdrawable > 0) {
+          poel::withdraw_rewards(pair_signer);
       };
       
       // Sweep any accumulated SupraCoin (from PoEL rewards OR user donations)
@@ -419,7 +445,9 @@ module spike_amm::amm_pair {
           // Since AMM liquidity uses internal FA wrappers, any native SupraCoin 
           // in the pair object is pure reward/surplus and can be safely swept entirely.
           let fee_to = amm_controller::get_fee_to();
-          supra_account::transfer_coins<SupraCoin>(pair_signer, fee_to, total_balance);
+          if (fee_to != @0x0) {
+              supra_account::transfer_coins<SupraCoin>(pair_signer, fee_to, total_balance);
+          };
       }
   }
 
@@ -436,6 +464,12 @@ module spike_amm::amm_pair {
     }
   }
 
+  inline fun add_cumulative_price_u128(acc: u128, price_q64: u128, time_elapsed: u128): u128 {
+    let max_u128_mask: u256 = (razor_libs::math::max_u128() as u256);
+    let total = (acc as u256) + ((price_q64 as u256) * (time_elapsed as u256));
+    ((total & max_u128_mask) as u128)
+  }
+
   inline fun update(
     lp: &mut Pair,
     balance0: u64,
@@ -446,11 +480,11 @@ module spike_amm::amm_pair {
     let now = timestamp::now_seconds();
     let time_elapsed = ((now - lp.block_timestamp_last) as u128);
     if (time_elapsed > 0 && reserve0 != 0 && reserve1 != 0) {
-      let price_0_cumulative_last_delta = fixedpoint64::to_u128(fixedpoint64::fraction(reserve1, reserve0)) * time_elapsed;
-      lp.price_0_cumulative_last = math::overflow_add(lp.price_0_cumulative_last, price_0_cumulative_last_delta);
+      let p0_q64 = fixedpoint64::to_u128(fixedpoint64::fraction(reserve1, reserve0));
+      let p1_q64 = fixedpoint64::to_u128(fixedpoint64::fraction(reserve0, reserve1));
 
-      let price_1_cumulative_last_delta = fixedpoint64::to_u128(fixedpoint64::fraction(reserve0, reserve1)) * time_elapsed;
-      lp.price_1_cumulative_last = math::overflow_add(lp.price_1_cumulative_last, price_1_cumulative_last_delta);
+      lp.price_0_cumulative_last = add_cumulative_price_u128(lp.price_0_cumulative_last, p0_q64, time_elapsed);
+      lp.price_1_cumulative_last = add_cumulative_price_u128(lp.price_1_cumulative_last, p1_q64, time_elapsed);
     };
     lp.block_timestamp_last = now;
 
@@ -462,6 +496,67 @@ module spike_amm::amm_pair {
       reserve1: (balance1 as u128),
       pair_address: liquidity_pool_address(token0_metadata, token1_metadata),
     })
+  }
+
+  // Seed the cache for pairs created before the upgrade. New pairs already have
+  // it from `initialize`. Legacy pairs without a `PairExtendRef` fall back to
+  // the live reserves they passed in.
+  inline fun ensure_pair_reserves(pair: Object<Pair>, reserve0: u64, reserve1: u64): (bool, u64, u64) acquires PairReserves, PairExtendRef {
+    let pair_addr = object::object_address(&pair);
+    if (exists<PairReserves>(pair_addr)) {
+      let (cached0, cached1) = pair_reserves_at(pair_addr);
+      (true, cached0, cached1)
+    } else if (!exists<PairExtendRef>(pair_addr)) {
+      (false, reserve0, reserve1)
+    } else {
+      let pair_signer = &generate_signer_for_pair(pair);
+      move_to(pair_signer, PairReserves { reserve0, reserve1 });
+      (true, reserve0, reserve1)
+    }
+  }
+
+  inline fun pair_reserves_at(pair_addr: address): (u64, u64) acquires PairReserves {
+    let r = borrow_global<PairReserves>(pair_addr);
+    (r.reserve0, r.reserve1)
+  }
+
+  inline fun set_pair_reserves_at(pair_addr: address, reserve0: u64, reserve1: u64) acquires PairReserves {
+    let r = borrow_global_mut<PairReserves>(pair_addr);
+    r.reserve0 = reserve0;
+    r.reserve1 = reserve1;
+  }
+
+  // Accrue the elapsed interval with the cached reserves, then cache the post-op balances.
+  inline fun sync(
+    pair: Object<Pair>,
+    lp: &mut Pair,
+    reserve0: u64,
+    reserve1: u64,
+    balance0: u64,
+    balance1: u64,
+  ) acquires PairReserves, PairExtendRef {
+    let (has_cache, cached0, cached1) = ensure_pair_reserves(pair, reserve0, reserve1);
+    update(lp, balance0, balance1, cached0, cached1);
+    if (has_cache) {
+      set_pair_reserves_at(object::object_address(&pair), balance0, balance1);
+    };
+  }
+
+  #[view]
+  public fun get_oracle_reserves(pair: Object<Pair>): (u64, u64) acquires Pair, PairReserves {
+    let pair_addr = object::object_address(&pair);
+    if (!exists<PairReserves>(pair_addr)) {
+      // Unmigrated pair: keep the previous live-reserve projection until it is
+      // migrated (the first state-changing op seeds the cache).
+      let lp = pair_data(&pair);
+      return (fungible_asset::balance(lp.token0), fungible_asset::balance(lp.token1))
+    };
+    pair_reserves_at(pair_addr)
+  }
+
+  #[view]
+  public fun block_timestamp_last(pair: Object<Pair>): u64 acquires Pair {
+    pair_data(&pair).block_timestamp_last
   }
 
   #[view]
@@ -490,31 +585,18 @@ module spike_amm::amm_pair {
         let root_k_last = math::sqrt_128(k_last);
         let total_supply = lp_token_supply(pair);
         if (root_k > root_k_last) {
-          let delta_k = ((root_k - root_k_last) as u128);
-          if (math::is_overflow_mul(total_supply, delta_k)) {
-            let numerator = (total_supply as u256) * (delta_k as u256) * (10);
-            let denominator = (root_k as u256) * (20) + (root_k_last as u256);
-            let liquidity = ((numerator / denominator) as u64);
-            if (liquidity > 0) {
-              mint_internal(pair, fee_to, liquidity);
-              event::emit(MintFeeEvent {
-                pair: lp_address,
-                to: fee_to,
-                fee_amount: liquidity,
-              });
-            };
-          } else {
-            let numerator = total_supply * delta_k * 10;
-            let denominator = (root_k as u128) * (20) + (root_k_last as u128);
-            let liquidity = ((numerator / denominator) as u64);
-            if (liquidity > 0) {
-              mint_internal(pair, fee_to, liquidity);
-              event::emit(MintFeeEvent {
-                pair: lp_address,
-                to: fee_to,
-                fee_amount: liquidity,
-              });
-            };
+          let delta_k = ((root_k - root_k_last) as u256);
+          let total_supply_256 = (total_supply as u256);
+          let numerator = total_supply_256 * delta_k;
+          let denominator = (root_k as u256) * 5 + (root_k_last as u256);
+          let liquidity = ((numerator / denominator) as u64);
+          if (liquidity > 0) {
+            mint_internal(pair, fee_to, liquidity);
+            event::emit(MintFeeEvent {
+              pair: lp_address,
+              to: fee_to,
+              fee_amount: liquidity,
+            });
           };
         }
       }
@@ -544,7 +626,7 @@ module spike_amm::amm_pair {
     fungible_token0: FungibleAsset,
     fungible_token1: FungibleAsset,
     to: address,
-  ): (u64, Object<Metadata>) acquires Pair {
+  ): (u64, Object<Metadata>) acquires Pair, PairReserves, PairExtendRef {
     let sender_address = signer::address_of(sender);
     let token0 = fungible_asset::metadata_from_asset(&fungible_token0);
     let token1 = fungible_asset::metadata_from_asset(&fungible_token1);
@@ -596,7 +678,7 @@ module spike_amm::amm_pair {
 
     let balance0 = fungible_asset::balance(lp.token0);
     let balance1 = fungible_asset::balance(lp.token1);
-    update(lp, balance0, balance1, reserve0, reserve1);
+    sync(pool, lp, reserve0, reserve1, balance0, balance1);
     if (fee_on) lp.k_last = (balance0 as u128) * (balance1 as u128);
 
     let lp_token_metadata = object::address_to_object<Metadata>(object::object_address(&pool));
@@ -618,7 +700,7 @@ module spike_amm::amm_pair {
     sender: &signer,
     pair: Object<Pair>,
     amount: u64,
-  ): (FungibleAsset, FungibleAsset) acquires Pair {
+  ): (FungibleAsset, FungibleAsset) acquires Pair, PairReserves, PairExtendRef {
     let lp_data = pair_data(&pair);
     assert!(!lp_data.locked, error::permission_denied(ERROR_LOCKED));
     assert!(amount > 0, error::invalid_argument(ERROR_ZERO_AMOUNT));
@@ -652,7 +734,7 @@ module spike_amm::amm_pair {
     let balance0 = fungible_asset::balance(store0); 
     let balance1 = fungible_asset::balance(store1);
     
-    update(lp, balance0, balance1, reserve0, reserve1);
+    sync(pair, lp, reserve0, reserve1, balance0, balance1);
     if (fee_on) lp.k_last = (balance0 as u128) * (balance1 as u128);
 
     let token0 = fungible_asset::metadata_from_asset(&redeemed0);
@@ -673,89 +755,13 @@ module spike_amm::amm_pair {
     }
   }
 
-  public(friend) fun swap(
-    sender: &signer,
-    pair: Object<Pair>,
-    token0_in: FungibleAsset,
-    amount0_out: u64,
-    token1_in: FungibleAsset,
-    amount1_out: u64,
-    to: address,
-  ): (FungibleAsset, FungibleAsset) acquires Pair {
-    amm_controller::assert_unpaused();
-    let lp_data = pair_data(&pair);
-    assert!(!lp_data.locked, error::permission_denied(ERROR_LOCKED));
-    let declared_amount0_in = fungible_asset::amount(&token0_in);
-    let declared_amount1_in = fungible_asset::amount(&token1_in);
-
-    assert!(declared_amount0_in > 0 || declared_amount1_in > 0, error::invalid_argument(ERROR_INSUFFICIENT_INPUT_AMOUNT));
-    assert!(amount0_out > 0 || amount1_out > 0, error::invalid_argument(ERROR_INSUFFICIENT_OUTPUT_AMOUNT));
-
-    let lp = pair_data_mut(&pair);
-    lock_pair(lp);
-    let store0 = lp.token0;
-    let store1 = lp.token1;
-    let reserve0 = fungible_asset::balance(store0);
-    let reserve1 = fungible_asset::balance(store1);
-
-    if (declared_amount0_in > 0) {
-        dispatchable_fungible_asset::deposit(store0, token0_in);
-    } else {
-        fungible_asset::destroy_zero(token0_in);
-    };
-
-    if (declared_amount1_in > 0) {
-        dispatchable_fungible_asset::deposit(store1, token1_in);
-    } else {
-        fungible_asset::destroy_zero(token1_in);
-    };
-
-    let swap_signer = &amm_controller::get_signer();
-
-    let token0_out = dispatchable_fungible_asset::withdraw(swap_signer, store0, amount0_out);
-    let token1_out = dispatchable_fungible_asset::withdraw(swap_signer, store1, amount1_out);
-
-    let balance0 = fungible_asset::balance(store0);
-    let balance1 = fungible_asset::balance(store1);
-    let actual_amount0_in = if (balance0 > reserve0 - amount0_out) {
-        balance0 - (reserve0 - amount0_out)
-    } else {
-        0
-    };
-    
-    let actual_amount1_in = if (balance1 > reserve1 - amount1_out) {
-        balance1 - (reserve1 - amount1_out)
-    } else {
-        0
-    };
-
-    let swap_fee = amm_controller::get_swap_fee();
-
-    assert_k_increase(balance0, balance1, actual_amount0_in, actual_amount1_in, reserve0, reserve1, swap_fee);
-    update(lp, balance0, balance1, reserve0, reserve1);
-
-    let pair_address = liquidity_pool_address(fungible_asset::store_metadata(lp.token0), fungible_asset::store_metadata(lp.token1));
-    
-    event::emit(SwapEvent {
-      sender: signer::address_of(sender),
-      amount0_in: actual_amount0_in,
-      amount1_in: actual_amount1_in,
-      amount0_out,
-      amount1_out,
-      pair_address: pair_address,
-      to,
-    });
-    unlock_pair(lp);
-    (token0_out, token1_out)
-  }
-
   public(friend) fun swap_fee_on_transfer(
     sender: &signer,
     pair: Object<Pair>,
     token0_in: FungibleAsset,
     token1_in: FungibleAsset,
     to: address,
-  ): (FungibleAsset, FungibleAsset) acquires Pair {
+  ): (FungibleAsset, FungibleAsset) acquires Pair, PairReserves, PairExtendRef {
     amm_controller::assert_unpaused();
     let lp_data = pair_data(&pair);
     assert!(!lp_data.locked, error::permission_denied(ERROR_LOCKED));
@@ -789,25 +795,36 @@ module spike_amm::amm_pair {
     let actual_amount0_in = if (balance0 > reserve0) { balance0 - reserve0 } else { 0 };
     let actual_amount1_in = if (balance1 > reserve1) { balance1 - reserve1 } else { 0 };
 
+    let swap_fee = amm_controller::get_swap_fee();
+
     let amount0_out = if (actual_amount1_in > 0) {
-        utils::get_amount_out(actual_amount1_in, reserve1, reserve0)
+        get_amount_out_with_fee(actual_amount1_in, reserve1, reserve0, swap_fee)
     } else { 0 };
 
     let amount1_out = if (actual_amount0_in > 0) {
-        utils::get_amount_out(actual_amount0_in, reserve0, reserve1)
+        get_amount_out_with_fee(actual_amount0_in, reserve0, reserve1, swap_fee)
     } else { 0 };
 
+    assert!(amount0_out > 0 || amount1_out > 0, error::invalid_argument(ERROR_INSUFFICIENT_OUTPUT_AMOUNT));
+    assert!(amount0_out < reserve0 && amount1_out < reserve1, error::invalid_argument(ERROR_INSUFFICIENT_OUTPUT_AMOUNT));
+
     let swap_signer = &amm_controller::get_signer();
-    let token0_out = dispatchable_fungible_asset::withdraw(swap_signer, store0, amount0_out);
-    let token1_out = dispatchable_fungible_asset::withdraw(swap_signer, store1, amount1_out);
+    let token0_out = if (amount0_out > 0) {
+        dispatchable_fungible_asset::withdraw(swap_signer, store0, amount0_out)
+    } else {
+        fungible_asset::zero(fungible_asset::store_metadata(store0))
+    };
+    let token1_out = if (amount1_out > 0) {
+        dispatchable_fungible_asset::withdraw(swap_signer, store1, amount1_out)
+    } else {
+        fungible_asset::zero(fungible_asset::store_metadata(store1))
+    };
 
     let final_balance0 = fungible_asset::balance(store0);
     let final_balance1 = fungible_asset::balance(store1);
-    
-    let swap_fee = amm_controller::get_swap_fee();
 
     assert_k_increase(final_balance0, final_balance1, actual_amount0_in, actual_amount1_in, reserve0, reserve1, swap_fee);
-    update(lp, final_balance0, final_balance1, reserve0, reserve1);
+    sync(pair, lp, reserve0, reserve1, final_balance0, final_balance1);
 
     let pair_address = liquidity_pool_address(fungible_asset::store_metadata(lp.token0), fungible_asset::store_metadata(lp.token1));
     
@@ -850,6 +867,20 @@ module spike_amm::amm_pair {
     };
   }
 
+  inline fun get_amount_out_with_fee(
+    amount_in: u64,
+    reserve_in: u64,
+    reserve_out: u64,
+    fee_bps: u8,
+  ): u64 {
+    assert!(amount_in > 0, error::invalid_argument(ERROR_INSUFFICIENT_INPUT_AMOUNT));
+    assert!(reserve_in > 0 && reserve_out > 0, error::invalid_state(ERROR_ZERO_AMOUNT));
+    let amount_in_with_fee = (amount_in as u256) * (10000 - (fee_bps as u256));
+    let numerator = amount_in_with_fee * (reserve_out as u256);
+    let denominator = (reserve_in as u256) * 10000 + amount_in_with_fee;
+    ((numerator / denominator) as u64)
+  }
+
   #[view]
   public fun liquidity_pool(
     token0: Object<Metadata>,
@@ -863,6 +894,9 @@ module spike_amm::amm_pair {
     token0: Object<Metadata>,
     token1: Object<Metadata>,
   ): (bool, address) {
+    if (token0 == token1) {
+      return (false, @0x0)
+    };
     let pool_address = liquidity_pool_address(token0, token1);
     (exists<Pair>(pool_address), pool_address)
   }
@@ -872,6 +906,7 @@ module spike_amm::amm_pair {
     token0: Object<Metadata>,
     token1: Object<Metadata>
   ): address {
+    assert!(token0 != token1, error::invalid_argument(ERROR_IDENTICAL_ADDRESSES));
     if (!sort::is_sorted_two(token0, token1)) {
       return liquidity_pool_address(token1, token0)
     };

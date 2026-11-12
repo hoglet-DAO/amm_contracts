@@ -55,6 +55,11 @@ module spike_amm::amm_controller {
   }
 
   #[event]
+  struct SetFeeOnEvent has drop, store {
+    fee_on: bool,
+  }
+
+  #[event]
   struct SetAdminEvent has drop, store {
     admin_address: address,
   }
@@ -100,8 +105,19 @@ module spike_amm::amm_controller {
   }
 
   #[view]
+  public fun get_pending_admin(): address acquires SwapConfig {
+    safe_swap_config().pending_admin
+  }
+
+  #[view]
+  public fun is_paused(): bool acquires SwapConfig {
+    safe_swap_config().paused
+  }
+
+  #[view]
   public fun get_fee_on(): bool acquires SwapConfig {
-    safe_swap_config().fee_on
+    let config = safe_swap_config();
+    config.fee_on && config.fee_to != @0x0
   }
 
   #[view]
@@ -178,7 +194,23 @@ module spike_amm::amm_controller {
     let swap_config = borrow_global_mut<SwapConfig>(@spike_amm);
     assert!(signer::address_of(account) == swap_config.current_admin, error::permission_denied(ERROR_FORBIDDEN));
     swap_config.fee_to = fee_to;
+    if (fee_to == @0x0) {
+      swap_config.fee_on = false;
+    };
     event::emit(SetFeeToEvent { fee_to });
+  }
+
+  public(friend) fun set_fee_on(
+    account: &signer,
+    fee_on: bool
+  ) acquires SwapConfig {
+    let swap_config = borrow_global_mut<SwapConfig>(@spike_amm);
+    assert!(signer::address_of(account) == swap_config.current_admin, error::permission_denied(ERROR_FORBIDDEN));
+    if (fee_on) {
+      assert!(swap_config.fee_to != @0x0, error::invalid_state(ERROR_INVALID_ADDRESS));
+    };
+    swap_config.fee_on = fee_on;
+    event::emit(SetFeeOnEvent { fee_on });
   }
 
   public(friend) fun set_admin_address(
