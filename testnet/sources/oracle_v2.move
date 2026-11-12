@@ -147,7 +147,7 @@ module spike_amm::amm_oracle_v2 {
   }
 
   #[view]
-  public fun consult(token_in: Object<Metadata>, token_out: Object<Metadata>): u128 acquires OracleV2 {
+  public fun consult_v2(token_in: Object<Metadata>, token_out: Object<Metadata>): u128 acquires OracleV2 {
     if (token_in == token_out) {
       return 0
     };
@@ -231,7 +231,7 @@ module spike_amm::amm_oracle_v2 {
     if (amm_factory::pair_exists(token_in, token_out)) {
       let pair = amm_pair::liquidity_pool(token_in, token_out);
       if (!amm_pair::is_locked(pair)) {
-        let price_q64 = consult(token_in, token_out);
+        let price_q64 = consult_v2(token_in, token_out);
         if (price_q64 > 0) {
           let liquidity = (pair_reserve_of(pair, token_out) as u128);
           if (liquidity > best_liquidity) {
@@ -252,8 +252,8 @@ module spike_amm::amm_oracle_v2 {
         let pair1 = amm_pair::liquidity_pool(token_in, intermediate);
         let pair2 = amm_pair::liquidity_pool(intermediate, token_out);
         if (!amm_pair::is_locked(pair1) && !amm_pair::is_locked(pair2)) {
-          let p1_q64 = consult(token_in, intermediate);
-          let p2_q64 = consult(intermediate, token_out);
+          let p1_q64 = consult_v2(token_in, intermediate);
+          let p2_q64 = consult_v2(intermediate, token_out);
           if (p1_q64 > 0 && p2_q64 > 0) {
             let liquidity = route_liquidity_2hop(pair1, pair2, intermediate, token_out);
             if (liquidity > best_liquidity) {
@@ -273,7 +273,7 @@ module spike_amm::amm_oracle_v2 {
   }
 
   #[view]
-  public fun get_average_price(token: Object<Metadata>): u128 acquires OracleV2 {
+  public fun get_average_price_v2(token: Object<Metadata>): u128 acquires OracleV2 {
     let anchor_token = get_anchor_token();
 
     if (token == anchor_token) {
